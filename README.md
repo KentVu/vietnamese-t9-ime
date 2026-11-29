@@ -12,6 +12,10 @@ An old-fashioned keypad based input method (T9) for Vietnamese, support accents
 
 You can try it online here: http://kentvu.github.io/vietnamese-t9-ime/
 
+For building the Android app on a development machine and installing/running
+instrumented tests from Termux, see
+[the Termux Android development guide](docs/termux-android-development.md).
+
 The T9 input method
 ===================
 (From [Wikipedia](https://en.wikipedia.org/wiki/T9_(predictive_text)#Design) )
