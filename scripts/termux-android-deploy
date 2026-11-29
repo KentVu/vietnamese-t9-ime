@@ -314,6 +314,10 @@ if ! grep -q 'IDLE' <<< "$daemon_status"; then
 fi
 
 mkdir "$run_dir"
+test_base="$state/test-base.apk"
+if [[ "$run_android_tests" == 1 && ! -s "$test_base" && -s "$test_apk_path" ]]; then
+  cp "$test_apk_path" "$test_base"
+fi
 echo "[2/3] Running $gradle_task..."
 if [[ "$run_android_tests" == 1 ]]; then
   ./gradlew --quiet "$gradle_task" "$test_gradle_task"
@@ -331,14 +335,11 @@ if [[ "$run_android_tests" == 1 ]]; then
   sha256sum "$run_dir/test.apk" | awk '{print $1}' > "$run_dir/test-sha256"
 fi
 
-kind=apk
-if [[ -s "$state/base.apk" ]] && cmp -s "$candidate" "$state/base.apk"; then
-  kind=unchanged
-elif [[ "$requested_mode" == patch && -s "$state/base.apk" ]]; then
+cli="$shared_state/archive-patcher-cli.jar"
+ensure_patcher_cli() {
   [[ -n "$patcher_repo" && -d "$patcher_repo" ]] ||
     { echo "Archive-patcher source root not found: $patcher_repo" >&2; exit 1; }
-  cli="$shared_state/archive-patcher-cli.jar"
-  rebuild_cli=0
+  local rebuild_cli=0 source_file classes cli_tmp javac_bin jar_bin
   if [[ ! -s "$cli" ]]; then
     rebuild_cli=1
   else
@@ -384,6 +385,38 @@ elif [[ "$requested_mode" == patch && -s "$state/base.apk" ]]; then
     rm -rf -- "$classes"
     trap - EXIT
   fi
+}
+
+if [[ "$run_android_tests" == 1 ]]; then
+  test_kind=apk
+  if [[ -s "$test_base" ]]; then
+    sha256sum "$test_base" | awk '{print $1}' > "$run_dir/test-base-sha256"
+    if cmp -s "$run_dir/test.apk" "$test_base"; then
+      test_kind=unchanged
+    elif [[ "$requested_mode" == patch ]]; then
+      ensure_patcher_cli
+      java_bin="$(command -v java)"
+      [[ -z "$java_home" ]] || java_bin="$JAVA_HOME/bin/java"
+      "$java_bin" -jar "$cli" \
+        --generate --old "$test_base" --new "$run_dir/test.apk" \
+        --patch "$run_dir/test.patch"
+      gzip -9 -c "$run_dir/test.patch" > "$run_dir/test.patch.gz"
+      rm -f -- "$run_dir/test.patch"
+      if (( $(stat -c '%s' "$run_dir/test.patch.gz") < $(stat -c '%s' "$run_dir/test.apk") )); then
+        test_kind=patch
+      else
+        rm -f -- "$run_dir/test.patch.gz"
+      fi
+    fi
+  fi
+  printf '%s\n' "$test_kind" > "$run_dir/test-kind"
+fi
+
+kind=apk
+if [[ -s "$state/base.apk" ]] && cmp -s "$candidate" "$state/base.apk"; then
+  kind=unchanged
+elif [[ "$requested_mode" == patch && -s "$state/base.apk" ]]; then
+  ensure_patcher_cli
   java_bin="$(command -v java)"
   [[ -z "$java_home" ]] || java_bin="$JAVA_HOME/bin/java"
 
@@ -404,6 +437,13 @@ REMOTE
 printf '\nFetching build result...\n'
 scp "$remote:$remote_run_dir/kind" "$local_tmp/kind"
 scp "$remote:$remote_run_dir/sha256" "$local_tmp/sha256"
+if ((run_android_tests)); then
+  scp "$remote:$remote_run_dir/test-kind" "$local_tmp/test-kind"
+  scp "$remote:$remote_run_dir/test-sha256" "$local_tmp/test-sha256"
+  if ssh "$remote" test -s "$remote_run_dir/test-base-sha256"; then
+    scp "$remote:$remote_run_dir/test-base-sha256" "$local_tmp/test-base-sha256"
+  fi
+fi
 kind="$(cat "$local_tmp/kind")"
 expected_hash="$(cat "$local_tmp/sha256")"
 app_unchanged=0
@@ -413,6 +453,26 @@ if [[ ! -f "$profile_state/force-full" && -s "$profile_state/base.apk" ]] &&
   cp "$profile_state/base.apk" "$local_tmp/candidate.apk"
   printf 'Reusing installed app APK; build is unchanged.\n'
 fi
+ensure_phone_patcher_cli() {
+  if [[ ! -s "$PATCHER_JAR" ]]; then
+    printf 'Downloading archive-patcher for the phone (one-time setup)...\n'
+    scp "$remote:$remote_cli" "$PATCHER_JAR"
+  else
+    local_cli_hash="$(sha256sum "$PATCHER_JAR" | cut -d ' ' -f 1)"
+    remote_cli_hash="$(
+      ssh "$remote" bash -s -- "$remote_cli" <<'REMOTE'
+if [[ -s "$1" ]]; then
+  sha256sum "$1" | cut -d ' ' -f 1
+fi
+REMOTE
+    )"
+    if [[ "$local_cli_hash" != "$remote_cli_hash" ]]; then
+      printf 'Updating archive-patcher on the phone...\n'
+      scp "$remote:$remote_cli" "$local_tmp/archive-patcher-cli.jar"
+      mv -f "$local_tmp/archive-patcher-cli.jar" "$PATCHER_JAR"
+    fi
+  fi
+}
 if ((app_unchanged == 0)); then
   case "$kind" in
     apk|unchanged)
@@ -420,24 +480,7 @@ if ((app_unchanged == 0)); then
       scp "$remote:$remote_run_dir/candidate.apk" "$local_tmp/candidate.apk"
       ;;
     patch)
-      if [[ ! -s "$PATCHER_JAR" ]]; then
-        printf 'Downloading archive-patcher for the phone (one-time setup)...\n'
-        scp "$remote:$remote_cli" "$PATCHER_JAR"
-      else
-        local_cli_hash="$(sha256sum "$PATCHER_JAR" | cut -d ' ' -f 1)"
-        remote_cli_hash="$(
-          ssh "$remote" bash -s -- "$remote_cli" <<'REMOTE'
-if [[ -s "$1" ]]; then
-  sha256sum "$1" | cut -d ' ' -f 1
-fi
-REMOTE
-        )"
-        if [[ "$local_cli_hash" != "$remote_cli_hash" ]]; then
-          printf 'Updating archive-patcher on the phone...\n'
-          scp "$remote:$remote_cli" "$local_tmp/archive-patcher-cli.jar"
-          mv -f "$local_tmp/archive-patcher-cli.jar" "$PATCHER_JAR"
-        fi
-      fi
+      ensure_phone_patcher_cli
       printf 'Transferring compressed patch...\n'
       scp "$remote:$remote_run_dir/update.patch.gz" "$local_tmp/update.patch.gz"
       gzip -dc "$local_tmp/update.patch.gz" > "$local_tmp/update.patch"
@@ -456,7 +499,12 @@ fi
 actual_hash="$(sha256sum "$local_tmp/candidate.apk" | cut -d ' ' -f 1)"
 [[ "$actual_hash" == "$expected_hash" ]] || die "APK hash mismatch; refusing to install."
 if ((run_android_tests)); then
-  expected_test_hash="$(ssh "$remote" cat "$remote_run_dir/test-sha256")"
+  test_kind="$(cat "$local_tmp/test-kind")"
+  case "$test_kind" in
+    apk|unchanged|patch) ;;
+    *) die "Unexpected Android test artifact type from workstation: $test_kind" ;;
+  esac
+  expected_test_hash="$(cat "$local_tmp/test-sha256")"
   [[ "$expected_test_hash" =~ ^[[:xdigit:]]{64}$ ]] ||
     die "Invalid Android test APK hash from build host."
   test_apk_cache="$profile_state/test-base.apk"
@@ -468,8 +516,24 @@ if ((run_android_tests)); then
     printf 'Reusing cached Android test APK.\n'
     cp "$test_apk_cache" "$local_tmp/test.apk"
   else
-    printf 'Transferring Android test APK...\n'
-    scp "$remote:$remote_run_dir/test.apk" "$local_tmp/test.apk"
+    test_patched=0
+    if [[ "$test_kind" == patch && -s "$test_apk_cache" &&
+      -s "$local_tmp/test-base-sha256" ]] &&
+      [[ "$cached_test_hash" == "$(cat "$local_tmp/test-base-sha256")" ]]; then
+      ensure_phone_patcher_cli
+      printf 'Transferring compressed Android test APK patch...\n'
+      scp "$remote:$remote_run_dir/test.patch.gz" "$local_tmp/test.patch.gz"
+      gzip -dc "$local_tmp/test.patch.gz" > "$local_tmp/test.patch"
+      java -jar "$PATCHER_JAR" --apply \
+        --old "$test_apk_cache" \
+        --patch "$local_tmp/test.patch" \
+        --new "$local_tmp/test.apk"
+      test_patched=1
+    fi
+    if ((!test_patched)); then
+      printf 'Transferring full Android test APK...\n'
+      scp "$remote:$remote_run_dir/test.apk" "$local_tmp/test.apk"
+    fi
     actual_test_hash="$(sha256sum "$local_tmp/test.apk" | cut -d ' ' -f 1)"
     [[ "$actual_test_hash" == "$expected_test_hash" ]] ||
       die "Android test APK hash mismatch; refusing to install tests."
@@ -507,10 +571,11 @@ fi
 touch "$profile_state/force-full"
 cp "$local_tmp/candidate.apk" "$profile_state/base.apk.next"
 mv -f "$profile_state/base.apk.next" "$profile_state/base.apk"
-if ! ssh "$remote" bash -s -- "$PROFILE_NAME" "$run_id" <<'REMOTE'
+if ! ssh "$remote" bash -s -- "$PROFILE_NAME" "$run_id" "$run_android_tests" <<'REMOTE'
 set -Eeuo pipefail
 profile_name=$1
 run_id=$2
+run_android_tests=$3
 case "$profile_name" in
   ''|*[!A-Za-z0-9._-]*) echo "Invalid profile name" >&2; exit 2 ;;
 esac
@@ -518,12 +583,20 @@ esac
 case "$run_id" in
   ''|*[!0-9-]*) echo "Invalid run identifier" >&2; exit 2 ;;
 esac
+case "$run_android_tests" in
+  0|1) ;;
+  *) echo "Invalid Android test selection" >&2; exit 2 ;;
+esac
 state="$HOME/.cache/termux-android-deploy/$profile_name"
 run_dir="$state/runs/$run_id"
 test -s "$run_dir/candidate.apk"
 cp "$run_dir/candidate.apk" "$state/base.apk.next"
 mv -f "$state/base.apk.next" "$state/base.apk"
-rm -rf -- "$run_dir"
+if [[ "$run_android_tests" == 1 ]]; then
+  test -s "$run_dir/test.apk"
+  cp "$run_dir/test.apk" "$state/test-base.apk.next"
+  mv -f "$state/test-base.apk.next" "$state/test-base.apk"
+fi
 REMOTE
 then
   if ((install_failed)); then
