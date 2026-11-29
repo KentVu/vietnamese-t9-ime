@@ -1,3 +1,5 @@
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+
 plugins {
     alias(libs.plugins.android.library)
     alias(libs.plugins.kotlin.multiplatform)
@@ -7,10 +9,8 @@ plugins {
 
 kotlin {
     androidTarget {
-        compilations.all {
-            kotlinOptions {
-                jvmTarget = libs.versions.jvmTarget.get()
-            }
+        compilerOptions {
+            jvmTarget.set(JvmTarget.JVM_11)
         }
     }
 
@@ -60,7 +60,12 @@ kotlin {
             }
         }
         val androidInstrumentedTest by getting {
+            kotlin.srcDir("src/commonTest/kotlin")
             dependencies {
+                implementation(libs.kotlin.test.junit)
+                implementation(libs.kotlinx.coroutines.test)
+                @OptIn(org.jetbrains.compose.ExperimentalComposeLibrary::class)
+                implementation(compose.uiTest)
                 implementation(libs.androidx.compose.ui.uiTestJunit4)
             }
         }
@@ -91,6 +96,7 @@ android {
 dependencies {
     implementation(libs.androidx.compose.ui.tooling.preview)
     implementation(libs.androidx.ui.test.android)
+    debugImplementation(libs.androidx.compose.ui.uiTestManifest)
     //debugImplementation(libs.androidx.compose.ui.tooling)
     //https://stackoverflow.com/a/68224436/1562087
     //debugImplementation(compose.uiTooling)

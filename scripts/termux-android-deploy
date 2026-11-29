@@ -1,0 +1,643 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+CONFIG_DIR="${T9_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/termux-android-deploy}"
+PROFILE_DIR="$CONFIG_DIR/profiles"
+STATE_ROOT="${T9_STATE_DIR:-$HOME/.local/state/termux-android-deploy}"
+PATCHER_JAR="$STATE_ROOT/archive-patcher-cli.jar"
+DEFAULT_TEST_GRADLE_TASK=":common:ui:assembleDebugAndroidTest"
+DEFAULT_TEST_APK_PATH="common/ui/build/outputs/apk/androidTest/debug/ui-debug-androidTest.apk"
+DEFAULT_TEST_COMPONENT="com.github.kentvu.t9vietnamese.ui.test/androidx.test.runner.AndroidJUnitRunner"
+
+die() {
+  printf 'Error: %s\n' "$*" >&2
+  exit 1
+}
+
+print_manual_install() {
+  printf 'APK retained at: %s\n' "$resolved_shared_apk"
+  printf 'Open Android package installer:\n  termux-open %q\n' "$resolved_shared_apk"
+  printf 'Or retry through Shizuku:\n'
+  printf '  rish -c "cp %s /data/local/tmp/android-deploy.apk && pm install -r /data/local/tmp/android-deploy.apk"\n' "$quoted_apk"
+}
+
+for command in ssh scp rish sha256sum realpath; do
+  command -v "$command" >/dev/null 2>&1 || die "Missing Termux command: $command"
+done
+[[ -t 0 && -t 1 ]] || die "Run this command from an interactive Termux terminal."
+
+mkdir -p "$PROFILE_DIR"
+
+new_profile() {
+  local name remote workspace task apk_path java_home patcher_repo debug_keystore
+  local test_task test_apk_path test_component file
+
+  read -r -p 'Profile name (letters, digits, dot, underscore, dash): ' name
+  [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] || die "Invalid profile name."
+  [[ "$name" != . && "$name" != .. ]] || die "Invalid profile name."
+  file="$PROFILE_DIR/$name.conf"
+  [[ ! -e "$file" ]] || die "Profile already exists: $name"
+
+  read -r -p 'SSH host (alias or user@host): ' remote
+  read -r -p 'Remote Android project root: ' workspace
+  read -r -p 'Gradle assemble task [:app:assembleDebug]: ' task
+  task="${task:-:app:assembleDebug}"
+  read -r -p 'APK path relative to project root [app/build/outputs/apk/debug/app-debug.apk]: ' apk_path
+  apk_path="${apk_path:-app/build/outputs/apk/debug/app-debug.apk}"
+  read -r -p 'Remote JAVA_HOME (blank to use host default): ' java_home
+  read -r -p 'Remote archive-patcher source root (blank disables patches): ' patcher_repo
+  read -r -p 'Debug keystore path (relative to project root; blank uses Gradle default): ' debug_keystore
+  read -r -p "Android test Gradle task [$DEFAULT_TEST_GRADLE_TASK]: " test_task
+  test_task="${test_task:-$DEFAULT_TEST_GRADLE_TASK}"
+  read -r -p "Android test APK path [$DEFAULT_TEST_APK_PATH]: " test_apk_path
+  test_apk_path="${test_apk_path:-$DEFAULT_TEST_APK_PATH}"
+  read -r -p "Instrumentation component [$DEFAULT_TEST_COMPONENT]: " test_component
+  test_component="${test_component:-$DEFAULT_TEST_COMPONENT}"
+
+  [[ -n "$remote" && "$workspace" == /* ]] || die "SSH host and an absolute project root are required."
+  [[ "$task" =~ ^[A-Za-z0-9:._-]+$ ]] || die "Invalid Gradle task."
+  [[ "$test_task" =~ ^[A-Za-z0-9:._-]+$ ]] || die "Invalid Android test Gradle task."
+  [[ "$apk_path" != /* && "$apk_path" != .. && "$apk_path" != ../* && "$apk_path" != */../* && "$apk_path" != */.. ]] ||
+    die "APK path must be relative to the project root and must not traverse upward."
+  [[ "$test_apk_path" != /* && "$test_apk_path" != .. && "$test_apk_path" != ../* && "$test_apk_path" != */../* && "$test_apk_path" != */.. ]] ||
+    die "Android test APK path must be relative to the project root and must not traverse upward."
+  [[ "$test_component" =~ ^[A-Za-z0-9._]+/[A-Za-z0-9._\$]+$ ]] || die "Invalid instrumentation component."
+  if [[ -n "$patcher_repo" && "$patcher_repo" != /* ]]; then
+    die "Archive-patcher source root must be an absolute path."
+  fi
+
+  {
+    printf 'remote=%s\n' "$remote"
+    printf 'workspace=%s\n' "$workspace"
+    printf 'gradle_task=%s\n' "$task"
+    printf 'apk_path=%s\n' "$apk_path"
+    printf 'java_home=%s\n' "$java_home"
+    printf 'patcher_repo=%s\n' "$patcher_repo"
+    printf 'debug_keystore=%s\n' "$debug_keystore"
+    printf 'test_gradle_task=%s\n' "$test_task"
+    printf 'test_apk_path=%s\n' "$test_apk_path"
+    printf 'test_component=%s\n' "$test_component"
+  } > "$file"
+  chmod 600 "$file"
+  printf 'Created profile: %s\n' "$name"
+  PROFILE_NAME="$name"
+}
+
+choose_profile() {
+  local profile choice
+  local -a profiles
+  shopt -s nullglob
+  profiles=("$PROFILE_DIR"/*.conf)
+  shopt -u nullglob
+
+  if ((${#profiles[@]} == 0)); then
+    printf 'No project profiles yet. Set up the first one.\n'
+    new_profile
+    return
+  fi
+
+  printf '\033[2J\033[H\033[1;36mAndroid deploy profiles\033[0m\n\n'
+  for index in "${!profiles[@]}"; do
+    profile="${profiles[$index]##*/}"
+    printf '  %d) %s\n' "$((index + 1))" "${profile%.conf}"
+  done
+  printf '  n) New profile\n  q) Quit\n\n'
+  read -r -p 'Choose a project: ' choice
+
+  case "$choice" in
+    n|N)
+      new_profile
+      return
+      ;;
+    q|Q)
+      exit 0
+      ;;
+  esac
+
+  [[ "$choice" =~ ^[0-9]+$ ]] || die "Invalid selection."
+  ((choice >= 1 && choice <= ${#profiles[@]})) || die "Selection out of range."
+  profile="${profiles[$((choice - 1))]##*/}"
+  PROFILE_NAME="${profile%.conf}"
+}
+
+read_profile() {
+  local file="$PROFILE_DIR/$PROFILE_NAME.conf"
+  local line key value
+  [[ -r "$file" ]] || die "Cannot read profile: $file"
+
+  remote=''
+  workspace=''
+  gradle_task=''
+  apk_path=''
+  java_home=''
+  patcher_repo=''
+  debug_keystore=''
+  test_gradle_task="$DEFAULT_TEST_GRADLE_TASK"
+  test_apk_path="$DEFAULT_TEST_APK_PATH"
+  test_component="$DEFAULT_TEST_COMPONENT"
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ -z "$line" || "$line" == \#* || "$line" != *=* ]] && continue
+    key="${line%%=*}"
+    value="${line#*=}"
+    case "$key" in
+      remote) remote="$value" ;;
+      workspace) workspace="$value" ;;
+      gradle_task) gradle_task="$value" ;;
+      apk_path) apk_path="$value" ;;
+      java_home) java_home="$value" ;;
+      patcher_repo) patcher_repo="$value" ;;
+      debug_keystore) debug_keystore="$value" ;;
+      test_gradle_task) test_gradle_task="$value" ;;
+      test_apk_path) test_apk_path="$value" ;;
+      test_component) test_component="$value" ;;
+      *) die "Unknown key '$key' in profile '$PROFILE_NAME'." ;;
+    esac
+  done < "$file"
+
+  [[ -n "$remote" && "$workspace" == /* && -n "$gradle_task" && -n "$apk_path" ]] ||
+    die "Profile '$PROFILE_NAME' is missing required values."
+  [[ "$PROFILE_NAME" != . && "$PROFILE_NAME" != .. ]] || die "Invalid profile name."
+  [[ "$gradle_task" =~ ^[A-Za-z0-9:._-]+$ ]] || die "Invalid Gradle task in profile."
+  [[ "$test_gradle_task" =~ ^[A-Za-z0-9:._-]+$ ]] || die "Invalid Android test Gradle task in profile."
+  [[ "$apk_path" != /* && "$apk_path" != .. && "$apk_path" != ../* && "$apk_path" != */../* && "$apk_path" != */.. ]] ||
+    die "APK path in profile must be relative and must not traverse upward."
+  [[ "$test_apk_path" != /* && "$test_apk_path" != .. && "$test_apk_path" != ../* && "$test_apk_path" != */../* && "$test_apk_path" != */.. ]] ||
+    die "Android test APK path in profile must be relative and must not traverse upward."
+  [[ "$test_component" =~ ^[A-Za-z0-9._]+/[A-Za-z0-9._\$]+$ ]] || die "Invalid instrumentation component in profile."
+  if [[ -n "$patcher_repo" && "$patcher_repo" != /* ]]; then
+    die "Archive-patcher source root in profile must be absolute."
+  fi
+}
+
+choose_profile
+read_profile
+
+printf '\n\033[2J\033[H\033[1;36m%s\033[0m\n' "$PROFILE_NAME"
+printf 'Project: %s\nTask:    %s\n\n' "$workspace" "$gradle_task"
+printf '  1) Low-data patch (sends full APK if no baseline exists)\n'
+printf '  2) Full APK (refresh baseline)\n'
+printf '  q) Quit\n\n'
+read -r -p 'Choose deployment mode: ' choice
+
+case "$choice" in
+  1) requested_mode=patch ;;
+  2) requested_mode=full ;;
+  q|Q) exit 0 ;;
+  *) die "Choose 1, 2, or q." ;;
+esac
+read -r -p 'Run Android instrumented tests on the phone after installation? [y/N]: ' test_choice
+case "$test_choice" in
+  y|Y|yes|YES) run_android_tests=1 ;;
+  ''|n|N|no|NO) run_android_tests=0 ;;
+  *) die "Answer y or n." ;;
+esac
+[[ "$requested_mode" != patch || -n "$patcher_repo" ]] ||
+  die "This profile has no patcher_repo; add one to enable low-data patching."
+if [[ "$requested_mode" == patch ]]; then
+  for command in java gzip; do
+    command -v "$command" >/dev/null 2>&1 || die "Missing Termux command: $command"
+  done
+fi
+
+profile_state="$STATE_ROOT/$PROFILE_NAME"
+mkdir -p "$profile_state" "$STATE_ROOT"
+run_id="$(date +%Y%m%d%H%M%S)-$$"
+local_tmp="$(mktemp -d "$profile_state/run.XXXXXX")"
+shared_apk=''
+shared_test_apk=''
+keep_shared_apk=0
+keep_shared_test_apk=0
+cleanup() {
+  rm -rf -- "$local_tmp"
+  if [[ -n "$shared_apk" && "$keep_shared_apk" == 0 ]]; then
+    rm -f -- "$shared_apk"
+  fi
+  if [[ -n "$shared_test_apk" && "$keep_shared_test_apk" == 0 ]]; then
+    rm -f -- "$shared_test_apk"
+  fi
+}
+trap cleanup EXIT
+
+if [[ -f "$profile_state/force-full" ]]; then
+  printf 'Previous install succeeded but baseline sync failed; forcing a full APK.\n'
+  requested_mode=full
+elif [[ "$requested_mode" == patch && ! -s "$profile_state/base.apk" ]]; then
+  printf 'No local baseline yet; the first install will send a full APK.\n'
+fi
+
+remote_state=".cache/termux-android-deploy/$PROFILE_NAME"
+remote_run_dir="$remote_state/runs/$run_id"
+remote_cli=".cache/termux-android-deploy/archive-patcher-cli.jar"
+
+printf '\nBuilding %s on %s...\n' "$PROFILE_NAME" "$remote"
+ssh "$remote" bash -s -- \
+  "$workspace" "$gradle_task" "$apk_path" "$patcher_repo" "$PROFILE_NAME" \
+  "$run_id" "$requested_mode" "$java_home" "$debug_keystore" "$run_android_tests" \
+  "$test_gradle_task" "$test_apk_path" "$test_component" <<'REMOTE'
+set -Eeuo pipefail
+
+workspace=$1
+gradle_task=$2
+apk_path=$3
+patcher_repo=$4
+profile_name=$5
+run_id=$6
+requested_mode=$7
+java_home=$8
+debug_keystore=$9
+run_android_tests=${10}
+test_gradle_task=${11}
+test_apk_path=${12}
+test_component=${13}
+
+case "$profile_name" in
+  ''|*[!A-Za-z0-9._-]*) echo "Invalid profile name" >&2; exit 2 ;;
+esac
+[[ "$profile_name" != . && "$profile_name" != .. ]] || { echo "Invalid profile name" >&2; exit 2; }
+case "$run_id" in
+  ''|*[!0-9-]*) echo "Invalid run identifier" >&2; exit 2 ;;
+esac
+case "$requested_mode" in
+  patch|full) ;;
+  *) echo "Invalid deployment mode" >&2; exit 2 ;;
+esac
+case "$run_android_tests" in
+  0|1) ;;
+  *) echo "Invalid Android test selection" >&2; exit 2 ;;
+esac
+if [[ "$run_android_tests" == 1 ]]; then
+  [[ "$test_gradle_task" =~ ^[A-Za-z0-9:._-]+$ ]] ||
+    { echo "Invalid Android test Gradle task" >&2; exit 2; }
+  [[ "$test_apk_path" != /* && "$test_apk_path" != .. && "$test_apk_path" != ../* &&
+    "$test_apk_path" != */../* && "$test_apk_path" != */.. ]] ||
+    { echo "Invalid Android test APK path" >&2; exit 2; }
+  [[ "$test_component" =~ ^[A-Za-z0-9._]+/[A-Za-z0-9._\$]+$ ]] ||
+    { echo "Invalid instrumentation component" >&2; exit 2; }
+fi
+
+if [[ ! -d "$workspace" || ! -x "$workspace/gradlew" ]]; then
+  echo "Project root or Gradle wrapper not found: $workspace" >&2
+  exit 1
+fi
+if [[ -n "$java_home" ]]; then
+  [[ -x "$java_home/bin/java" ]] || { echo "java not found under JAVA_HOME: $java_home" >&2; exit 1; }
+  export JAVA_HOME="$java_home"
+  export PATH="$JAVA_HOME/bin:$PATH"
+fi
+if [[ -n "$debug_keystore" ]]; then
+  [[ "$debug_keystore" == /* ]] || debug_keystore="$workspace/$debug_keystore"
+  [[ -r "$debug_keystore" ]] || { echo "Debug keystore is not readable: $debug_keystore" >&2; exit 1; }
+  export DEBUG_KEYSTORE="$(realpath "$debug_keystore")"
+  export DEBUG_KEYSTORE_PASSWORD="${DEBUG_KEYSTORE_PASSWORD:-android}"
+  export DEBUG_KEY_ALIAS="${DEBUG_KEY_ALIAS:-androiddebugkey}"
+  export DEBUG_KEY_PASSWORD="${DEBUG_KEY_PASSWORD:-android}"
+fi
+
+state="$HOME/.cache/termux-android-deploy/$profile_name"
+shared_state="$HOME/.cache/termux-android-deploy"
+run_dir="$state/runs/$run_id"
+umask 077
+mkdir -p "$state/runs"
+exec 9>"$state/build.lock"
+flock 9
+
+cd "$workspace"
+echo "[1/3] Checking for an idle Gradle daemon..."
+daemon_status="$(./gradlew --status 2>&1)" || {
+  printf '%s\n' "$daemon_status" >&2
+  exit 1
+}
+printf '%s\n' "$daemon_status"
+if ! grep -q 'IDLE' <<< "$daemon_status"; then
+  echo "No idle Gradle daemon; start one on the workstation and retry." >&2
+  exit 1
+fi
+
+mkdir "$run_dir"
+test_base="$state/test-base.apk"
+if [[ "$run_android_tests" == 1 && ! -s "$test_base" && -s "$test_apk_path" ]]; then
+  cp "$test_apk_path" "$test_base"
+fi
+echo "[2/3] Running $gradle_task..."
+if [[ "$run_android_tests" == 1 ]]; then
+  ./gradlew --quiet "$gradle_task" "$test_gradle_task"
+else
+  ./gradlew --quiet "$gradle_task"
+fi
+[[ -s "$apk_path" ]] || { echo "APK not found: $workspace/$apk_path" >&2; exit 1; }
+
+candidate="$run_dir/candidate.apk"
+cp "$apk_path" "$candidate"
+sha256sum "$candidate" | awk '{print $1}' > "$run_dir/sha256"
+if [[ "$run_android_tests" == 1 ]]; then
+  [[ -s "$test_apk_path" ]] || { echo "Android test APK not found: $workspace/$test_apk_path" >&2; exit 1; }
+  cp "$test_apk_path" "$run_dir/test.apk"
+  sha256sum "$run_dir/test.apk" | awk '{print $1}' > "$run_dir/test-sha256"
+fi
+
+cli="$shared_state/archive-patcher-cli.jar"
+ensure_patcher_cli() {
+  [[ -n "$patcher_repo" && -d "$patcher_repo" ]] ||
+    { echo "Archive-patcher source root not found: $patcher_repo" >&2; exit 1; }
+  local rebuild_cli=0 source_file classes cli_tmp javac_bin jar_bin
+  if [[ ! -s "$cli" ]]; then
+    rebuild_cli=1
+  else
+    while IFS= read -r -d '' source_file; do
+      if [[ "$source_file" -nt "$cli" ]]; then
+        rebuild_cli=1
+        break
+      fi
+    done < <(
+      find \
+        "$patcher_repo/shared/src/main/java" \
+        "$patcher_repo/generator/src/main/java" \
+        "$patcher_repo/applier/src/main/java" \
+        "$patcher_repo/explainer/src/main/java" \
+        "$patcher_repo/tools/src/main/java" \
+        -name '*.java' -print0
+    )
+    [[ ! "$patcher_repo/LICENSE" -nt "$cli" ]] || rebuild_cli=1
+  fi
+  if ((rebuild_cli)); then
+    classes="$(mktemp -d "$shared_state/compile.XXXXXX")"
+    cli_tmp="$cli.tmp.$run_id"
+    trap 'rm -rf -- "$classes"; rm -f -- "$cli_tmp"' EXIT
+    javac_bin="$(command -v javac)"
+    jar_bin="$(command -v jar)"
+    if [[ -n "$java_home" ]]; then
+      javac_bin="$JAVA_HOME/bin/javac"
+      jar_bin="$JAVA_HOME/bin/jar"
+    fi
+    echo "[3/3] Building archive-patcher CLI once on the workstation..."
+    find \
+      "$patcher_repo/shared/src/main/java" \
+      "$patcher_repo/generator/src/main/java" \
+      "$patcher_repo/applier/src/main/java" \
+      "$patcher_repo/explainer/src/main/java" \
+      "$patcher_repo/tools/src/main/java" \
+      -name '*.java' -print0 |
+      xargs -0 "$javac_bin" --release 8 -d "$classes"
+    "$jar_bin" --create --file "$cli_tmp" \
+      --main-class com.google.archivepatcher.tools.FileByFileTool \
+      -C "$classes" . -C "$patcher_repo" LICENSE
+    mv -f "$cli_tmp" "$cli"
+    rm -rf -- "$classes"
+    trap - EXIT
+  fi
+}
+
+if [[ "$run_android_tests" == 1 ]]; then
+  test_kind=apk
+  if [[ -s "$test_base" ]]; then
+    sha256sum "$test_base" | awk '{print $1}' > "$run_dir/test-base-sha256"
+    if cmp -s "$run_dir/test.apk" "$test_base"; then
+      test_kind=unchanged
+    elif [[ "$requested_mode" == patch ]]; then
+      ensure_patcher_cli
+      java_bin="$(command -v java)"
+      [[ -z "$java_home" ]] || java_bin="$JAVA_HOME/bin/java"
+      "$java_bin" -jar "$cli" \
+        --generate --old "$test_base" --new "$run_dir/test.apk" \
+        --patch "$run_dir/test.patch"
+      gzip -9 -c "$run_dir/test.patch" > "$run_dir/test.patch.gz"
+      rm -f -- "$run_dir/test.patch"
+      if (( $(stat -c '%s' "$run_dir/test.patch.gz") < $(stat -c '%s' "$run_dir/test.apk") )); then
+        test_kind=patch
+      else
+        rm -f -- "$run_dir/test.patch.gz"
+      fi
+    fi
+  fi
+  printf '%s\n' "$test_kind" > "$run_dir/test-kind"
+fi
+
+kind=apk
+if [[ -s "$state/base.apk" ]] && cmp -s "$candidate" "$state/base.apk"; then
+  kind=unchanged
+elif [[ "$requested_mode" == patch && -s "$state/base.apk" ]]; then
+  ensure_patcher_cli
+  java_bin="$(command -v java)"
+  [[ -z "$java_home" ]] || java_bin="$JAVA_HOME/bin/java"
+
+  echo "[3/3] Generating compressed APK delta..."
+  "$java_bin" -jar "$cli" \
+    --generate --old "$state/base.apk" --new "$candidate" \
+    --patch "$run_dir/update.patch"
+  gzip -9 -c "$run_dir/update.patch" > "$run_dir/update.patch.gz"
+  rm -f -- "$run_dir/update.patch"
+  kind=patch
+else
+  echo "[3/3] Sending full APK (no usable patch baseline)."
+fi
+
+printf '%s\n' "$kind" > "$run_dir/kind"
+REMOTE
+
+printf '\nFetching build result...\n'
+scp "$remote:$remote_run_dir/kind" "$local_tmp/kind"
+scp "$remote:$remote_run_dir/sha256" "$local_tmp/sha256"
+if ((run_android_tests)); then
+  scp "$remote:$remote_run_dir/test-kind" "$local_tmp/test-kind"
+  scp "$remote:$remote_run_dir/test-sha256" "$local_tmp/test-sha256"
+  if ssh "$remote" test -s "$remote_run_dir/test-base-sha256"; then
+    scp "$remote:$remote_run_dir/test-base-sha256" "$local_tmp/test-base-sha256"
+  fi
+fi
+kind="$(cat "$local_tmp/kind")"
+expected_hash="$(cat "$local_tmp/sha256")"
+app_unchanged=0
+if [[ ! -f "$profile_state/force-full" && -s "$profile_state/base.apk" ]] &&
+  [[ "$(sha256sum "$profile_state/base.apk" | cut -d ' ' -f 1)" == "$expected_hash" ]]; then
+  app_unchanged=1
+  cp "$profile_state/base.apk" "$local_tmp/candidate.apk"
+  printf 'Reusing installed app APK; build is unchanged.\n'
+fi
+ensure_phone_patcher_cli() {
+  if [[ ! -s "$PATCHER_JAR" ]]; then
+    printf 'Downloading archive-patcher for the phone (one-time setup)...\n'
+    scp "$remote:$remote_cli" "$PATCHER_JAR"
+  else
+    local_cli_hash="$(sha256sum "$PATCHER_JAR" | cut -d ' ' -f 1)"
+    remote_cli_hash="$(
+      ssh "$remote" bash -s -- "$remote_cli" <<'REMOTE'
+if [[ -s "$1" ]]; then
+  sha256sum "$1" | cut -d ' ' -f 1
+fi
+REMOTE
+    )"
+    if [[ "$local_cli_hash" != "$remote_cli_hash" ]]; then
+      printf 'Updating archive-patcher on the phone...\n'
+      scp "$remote:$remote_cli" "$local_tmp/archive-patcher-cli.jar"
+      mv -f "$local_tmp/archive-patcher-cli.jar" "$PATCHER_JAR"
+    fi
+  fi
+}
+if ((app_unchanged == 0)); then
+  case "$kind" in
+    apk|unchanged)
+      printf 'Transferring full APK...\n'
+      scp "$remote:$remote_run_dir/candidate.apk" "$local_tmp/candidate.apk"
+      ;;
+    patch)
+      ensure_phone_patcher_cli
+      printf 'Transferring compressed patch...\n'
+      scp "$remote:$remote_run_dir/update.patch.gz" "$local_tmp/update.patch.gz"
+      gzip -dc "$local_tmp/update.patch.gz" > "$local_tmp/update.patch"
+      printf 'Applying patch on the phone...\n'
+      java -jar "$PATCHER_JAR" --apply \
+        --old "$profile_state/base.apk" \
+        --patch "$local_tmp/update.patch" \
+        --new "$local_tmp/candidate.apk"
+      ;;
+    *)
+      die "Unexpected artifact type from workstation: $kind"
+      ;;
+  esac
+fi
+
+actual_hash="$(sha256sum "$local_tmp/candidate.apk" | cut -d ' ' -f 1)"
+[[ "$actual_hash" == "$expected_hash" ]] || die "APK hash mismatch; refusing to install."
+if ((run_android_tests)); then
+  test_kind="$(cat "$local_tmp/test-kind")"
+  case "$test_kind" in
+    apk|unchanged|patch) ;;
+    *) die "Unexpected Android test artifact type from workstation: $test_kind" ;;
+  esac
+  expected_test_hash="$(cat "$local_tmp/test-sha256")"
+  [[ "$expected_test_hash" =~ ^[[:xdigit:]]{64}$ ]] ||
+    die "Invalid Android test APK hash from build host."
+  test_apk_cache="$profile_state/test-base.apk"
+  cached_test_hash=''
+  if [[ -s "$test_apk_cache" ]]; then
+    cached_test_hash="$(sha256sum "$test_apk_cache" | cut -d ' ' -f 1)"
+  fi
+  if [[ "$cached_test_hash" == "$expected_test_hash" ]]; then
+    printf 'Reusing cached Android test APK.\n'
+    cp "$test_apk_cache" "$local_tmp/test.apk"
+  else
+    test_patched=0
+    if [[ "$test_kind" == patch && -s "$test_apk_cache" &&
+      -s "$local_tmp/test-base-sha256" ]] &&
+      [[ "$cached_test_hash" == "$(cat "$local_tmp/test-base-sha256")" ]]; then
+      ensure_phone_patcher_cli
+      printf 'Transferring compressed Android test APK patch...\n'
+      scp "$remote:$remote_run_dir/test.patch.gz" "$local_tmp/test.patch.gz"
+      gzip -dc "$local_tmp/test.patch.gz" > "$local_tmp/test.patch"
+      java -jar "$PATCHER_JAR" --apply \
+        --old "$test_apk_cache" \
+        --patch "$local_tmp/test.patch" \
+        --new "$local_tmp/test.apk"
+      test_patched=1
+    fi
+    if ((!test_patched)); then
+      printf 'Transferring full Android test APK...\n'
+      scp "$remote:$remote_run_dir/test.apk" "$local_tmp/test.apk"
+    fi
+    actual_test_hash="$(sha256sum "$local_tmp/test.apk" | cut -d ' ' -f 1)"
+    [[ "$actual_test_hash" == "$expected_test_hash" ]] ||
+      die "Android test APK hash mismatch; refusing to install tests."
+    cp "$local_tmp/test.apk" "$test_apk_cache.next"
+    mv -f "$test_apk_cache.next" "$test_apk_cache"
+  fi
+fi
+
+printf '\nInstalling verified APK...\n'
+[[ -d "$HOME/storage/downloads" ]] ||
+  die "Termux shared storage is unavailable; run termux-setup-storage first."
+install_failed=0
+install_output=''
+if ((app_unchanged)); then
+  printf 'Installed app already matches this build; skipping reinstall.\n'
+else
+  shared_apk="$HOME/storage/downloads/android-deploy-$run_id.apk"
+  cp "$local_tmp/candidate.apk" "$shared_apk"
+  resolved_shared_apk="$(realpath "$shared_apk")"
+  printf -v quoted_apk '%q' "$resolved_shared_apk"
+  if ! install_output="$(rish -c "cp $quoted_apk /data/local/tmp/android-deploy.apk && pm install -r /data/local/tmp/android-deploy.apk" 2>&1)"; then
+    install_failed=1
+  elif ! grep -Fxq 'Success' <<< "$install_output"; then
+    install_failed=1
+  fi
+  if ((install_failed)); then
+    keep_shared_apk=1
+    printf '%s\n' "$install_output"
+    printf '\nAutomatic install failed; the verified APK will be kept for manual installation.\n'
+  else
+    printf '%s\n' "$install_output"
+  fi
+fi
+
+touch "$profile_state/force-full"
+cp "$local_tmp/candidate.apk" "$profile_state/base.apk.next"
+mv -f "$profile_state/base.apk.next" "$profile_state/base.apk"
+if ! ssh "$remote" bash -s -- "$PROFILE_NAME" "$run_id" "$run_android_tests" <<'REMOTE'
+set -Eeuo pipefail
+profile_name=$1
+run_id=$2
+run_android_tests=$3
+case "$profile_name" in
+  ''|*[!A-Za-z0-9._-]*) echo "Invalid profile name" >&2; exit 2 ;;
+esac
+[[ "$profile_name" != . && "$profile_name" != .. ]] || { echo "Invalid profile name" >&2; exit 2; }
+case "$run_id" in
+  ''|*[!0-9-]*) echo "Invalid run identifier" >&2; exit 2 ;;
+esac
+case "$run_android_tests" in
+  0|1) ;;
+  *) echo "Invalid Android test selection" >&2; exit 2 ;;
+esac
+state="$HOME/.cache/termux-android-deploy/$profile_name"
+run_dir="$state/runs/$run_id"
+test -s "$run_dir/candidate.apk"
+cp "$run_dir/candidate.apk" "$state/base.apk.next"
+mv -f "$state/base.apk.next" "$state/base.apk"
+if [[ "$run_android_tests" == 1 ]]; then
+  test -s "$run_dir/test.apk"
+  cp "$run_dir/test.apk" "$state/test-base.apk.next"
+  mv -f "$state/test-base.apk.next" "$state/test-base.apk"
+fi
+REMOTE
+then
+  if ((install_failed)); then
+    print_manual_install
+  fi
+  die "Remote baseline sync failed; the next run will use a full APK."
+fi
+
+rm -f "$profile_state/force-full"
+if ((install_failed)); then
+  printf '\nInstall failed, but the verified APK baseline was synchronized.\n'
+  print_manual_install
+  exit 1
+fi
+if ((run_android_tests)); then
+  printf '\nInstalling Android test APK...\n'
+  shared_test_apk="$HOME/storage/downloads/android-deploy-test-$run_id.apk"
+  cp "$local_tmp/test.apk" "$shared_test_apk"
+  resolved_shared_test_apk="$(realpath "$shared_test_apk")"
+  printf -v quoted_test_apk '%q' "$resolved_shared_test_apk"
+  if ! test_install_output="$(rish -c "cp $quoted_test_apk /data/local/tmp/android-deploy-test.apk && pm install -r -t /data/local/tmp/android-deploy-test.apk && rm -f /data/local/tmp/android-deploy-test.apk" 2>&1)" ||
+    ! grep -Fxq 'Success' <<< "$test_install_output"; then
+    keep_shared_test_apk=1
+    printf '%s\n' "$test_install_output" >&2
+    printf 'Test APK retained at: %s\n' "$resolved_shared_test_apk" >&2
+    die "Could not install Android test APK."
+  fi
+  printf '%s\n' "$test_install_output"
+
+  printf '\nRunning Android instrumented tests on the phone...\n'
+  printf -v quoted_test_component '%q' "$test_component"
+  test_failed=0
+  if ! test_output="$(rish -c "am instrument -w -r $quoted_test_component" 2>&1)"; then
+    test_failed=1
+  fi
+  printf '%s\n' "$test_output"
+  if [[ "$test_output" != *"INSTRUMENTATION_CODE: -1"* ||
+    "$test_output" != *"OK ("* || "$test_output" == *"FAILURES!!!"* ]]; then
+    test_failed=1
+  fi
+  ((test_failed == 0)) || die "Android instrumented tests failed."
+  printf 'Android instrumented tests passed.\n'
+fi
+printf '\n\033[1;32mUpdate installed; %s baseline synchronized.\033[0m\n' "$PROFILE_NAME"
