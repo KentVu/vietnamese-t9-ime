@@ -407,7 +407,7 @@ scp "$remote:$remote_run_dir/sha256" "$local_tmp/sha256"
 kind="$(cat "$local_tmp/kind")"
 expected_hash="$(cat "$local_tmp/sha256")"
 app_unchanged=0
-if [[ -s "$profile_state/base.apk" ]] &&
+if [[ ! -f "$profile_state/force-full" && -s "$profile_state/base.apk" ]] &&
   [[ "$(sha256sum "$profile_state/base.apk" | cut -d ' ' -f 1)" == "$expected_hash" ]]; then
   app_unchanged=1
   cp "$profile_state/base.apk" "$local_tmp/candidate.apk"
@@ -481,23 +481,27 @@ fi
 printf '\nInstalling verified APK...\n'
 [[ -d "$HOME/storage/downloads" ]] ||
   die "Termux shared storage is unavailable; run termux-setup-storage first."
-shared_apk="$HOME/storage/downloads/android-deploy-$run_id.apk"
-cp "$local_tmp/candidate.apk" "$shared_apk"
-resolved_shared_apk="$(realpath "$shared_apk")"
-printf -v quoted_apk '%q' "$resolved_shared_apk"
 install_failed=0
 install_output=''
-if ! install_output="$(rish -c "cp $quoted_apk /data/local/tmp/android-deploy.apk && pm install -r /data/local/tmp/android-deploy.apk" 2>&1)"; then
-  install_failed=1
-elif ! grep -Fxq 'Success' <<< "$install_output"; then
-  install_failed=1
-fi
-if ((install_failed)); then
-  keep_shared_apk=1
-  printf '%s\n' "$install_output"
-  printf '\nAutomatic install failed; the verified APK will be kept for manual installation.\n'
+if ((app_unchanged)); then
+  printf 'Installed app already matches this build; skipping reinstall.\n'
 else
-  printf '%s\n' "$install_output"
+  shared_apk="$HOME/storage/downloads/android-deploy-$run_id.apk"
+  cp "$local_tmp/candidate.apk" "$shared_apk"
+  resolved_shared_apk="$(realpath "$shared_apk")"
+  printf -v quoted_apk '%q' "$resolved_shared_apk"
+  if ! install_output="$(rish -c "cp $quoted_apk /data/local/tmp/android-deploy.apk && pm install -r /data/local/tmp/android-deploy.apk" 2>&1)"; then
+    install_failed=1
+  elif ! grep -Fxq 'Success' <<< "$install_output"; then
+    install_failed=1
+  fi
+  if ((install_failed)); then
+    keep_shared_apk=1
+    printf '%s\n' "$install_output"
+    printf '\nAutomatic install failed; the verified APK will be kept for manual installation.\n'
+  else
+    printf '%s\n' "$install_output"
+  fi
 fi
 
 touch "$profile_state/force-full"
