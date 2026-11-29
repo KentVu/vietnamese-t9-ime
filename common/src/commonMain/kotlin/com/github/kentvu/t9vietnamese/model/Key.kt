@@ -4,5 +4,5 @@ data class Key(
     val action: Action,
     val subChars: String? = null,
     val longAction: Action? = null
-) {}
+)
 
