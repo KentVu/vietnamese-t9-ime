@@ -5,7 +5,6 @@ import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.runComposeUiTest
 import kotlin.test.Test
-import kotlin.text.Regex
 
 @OptIn(ExperimentalTestApi::class)
 class T9AppEndToEndTest {
