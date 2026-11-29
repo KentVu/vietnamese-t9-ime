@@ -1,0 +1,318 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+CONFIG_DIR="${T9_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/termux-android-deploy}"
+PROFILE_DIR="$CONFIG_DIR/profiles"
+STATE_ROOT="${T9_STATE_DIR:-$HOME/.local/state/termux-android-deploy}"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+PATCHER_JAR="$SCRIPT_DIR/archive-patcher-cli.jar"
+
+die() {
+  printf 'Error: %s\n' "$*" >&2
+  exit 1
+}
+
+for command in ssh scp java rish gzip sha256sum; do
+  command -v "$command" >/dev/null 2>&1 || die "Missing Termux command: $command"
+done
+[[ -t 0 && -t 1 ]] || die "Run this command from an interactive Termux terminal."
+
+mkdir -p "$PROFILE_DIR"
+
+new_profile() {
+  local name remote workspace task apk_path java_home file
+
+  read -r -p 'Profile name (letters, digits, dot, underscore, dash): ' name
+  [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] || die "Invalid profile name."
+  file="$PROFILE_DIR/$name.conf"
+  [[ ! -e "$file" ]] || die "Profile already exists: $name"
+
+  read -r -p 'SSH host (alias or user@host): ' remote
+  read -r -p 'Remote Android project root: ' workspace
+  read -r -p 'Gradle assemble task [:app:assembleDebug]: ' task
+  task="${task:-:app:assembleDebug}"
+  read -r -p 'APK path relative to project root [app/build/outputs/apk/debug/app-debug.apk]: ' apk_path
+  apk_path="${apk_path:-app/build/outputs/apk/debug/app-debug.apk}"
+  read -r -p 'Remote JAVA_HOME (blank to use host default): ' java_home
+
+  [[ -n "$remote" && "$workspace" == /* ]] || die "SSH host and an absolute project root are required."
+  [[ "$task" =~ ^[A-Za-z0-9:._-]+$ ]] || die "Invalid Gradle task."
+  [[ "$apk_path" != /* && "$apk_path" != .. && "$apk_path" != ../* && "$apk_path" != */../* ]] ||
+    die "APK path must be relative to the project root and must not traverse upward."
+
+  {
+    printf 'remote=%s\n' "$remote"
+    printf 'workspace=%s\n' "$workspace"
+    printf 'gradle_task=%s\n' "$task"
+    printf 'apk_path=%s\n' "$apk_path"
+    printf 'java_home=%s\n' "$java_home"
+  } > "$file"
+  chmod 600 "$file"
+  printf 'Created profile: %s\n' "$name"
+  PROFILE_NAME="$name"
+}
+
+choose_profile() {
+  local profile choice
+  local -a profiles
+  shopt -s nullglob
+  profiles=("$PROFILE_DIR"/*.conf)
+  shopt -u nullglob
+
+  if ((${#profiles[@]} == 0)); then
+    printf 'No project profiles yet. Set up the first one.\n'
+    new_profile
+    return
+  fi
+
+  printf '\033[2J\033[H\033[1;36mAndroid deploy profiles\033[0m\n\n'
+  for index in "${!profiles[@]}"; do
+    profile="${profiles[$index]##*/}"
+    printf '  %d) %s\n' "$((index + 1))" "${profile%.conf}"
+  done
+  printf '  n) New profile\n  q) Quit\n\n'
+  read -r -p 'Choose a project: ' choice
+
+  case "$choice" in
+    n|N)
+      new_profile
+      return
+      ;;
+    q|Q)
+      exit 0
+      ;;
+  esac
+
+  [[ "$choice" =~ ^[0-9]+$ ]] || die "Invalid selection."
+  ((choice >= 1 && choice <= ${#profiles[@]})) || die "Selection out of range."
+  profile="${profiles[$((choice - 1))]##*/}"
+  PROFILE_NAME="${profile%.conf}"
+}
+
+read_profile() {
+  local file="$PROFILE_DIR/$PROFILE_NAME.conf"
+  local line key value
+  [[ -r "$file" ]] || die "Cannot read profile: $file"
+
+  remote=''
+  workspace=''
+  gradle_task=''
+  apk_path=''
+  java_home=''
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ -z "$line" || "$line" == \#* || "$line" != *=* ]] && continue
+    key="${line%%=*}"
+    value="${line#*=}"
+    case "$key" in
+      remote) remote="$value" ;;
+      workspace) workspace="$value" ;;
+      gradle_task) gradle_task="$value" ;;
+      apk_path) apk_path="$value" ;;
+      java_home) java_home="$value" ;;
+      *) die "Unknown key '$key' in profile '$PROFILE_NAME'." ;;
+    esac
+  done < "$file"
+
+  [[ -n "$remote" && "$workspace" == /* && -n "$gradle_task" && -n "$apk_path" ]] ||
+    die "Profile '$PROFILE_NAME' is missing required values."
+  [[ "$gradle_task" =~ ^[A-Za-z0-9:._-]+$ ]] || die "Invalid Gradle task in profile."
+  [[ "$apk_path" != /* && "$apk_path" != .. && "$apk_path" != ../* && "$apk_path" != */../* ]] ||
+    die "APK path in profile must be relative and must not traverse upward."
+}
+
+choose_profile
+read_profile
+
+printf '\n\033[2J\033[H\033[1;36m%s\033[0m\n' "$PROFILE_NAME"
+printf 'Project: %s\nTask:    %s\n\n' "$workspace" "$gradle_task"
+printf '  1) Low-data patch (sends full APK if no baseline exists)\n'
+printf '  2) Full APK (refresh baseline)\n'
+printf '  q) Quit\n\n'
+read -r -p 'Choose deployment mode: ' choice
+
+case "$choice" in
+  1) requested_mode=patch ;;
+  2) requested_mode=full ;;
+  q|Q) exit 0 ;;
+  *) die "Choose 1, 2, or q." ;;
+esac
+[[ "$requested_mode" != patch || -s "$PATCHER_JAR" ]] ||
+  die "Bundled patcher not found: $PATCHER_JAR"
+
+profile_state="$STATE_ROOT/$PROFILE_NAME"
+mkdir -p "$profile_state"
+run_id="$(date +%Y%m%d%H%M%S)-$$"
+local_tmp="$(mktemp -d "$profile_state/run.XXXXXX")"
+trap 'rm -rf -- "$local_tmp"' EXIT
+
+if [[ -f "$profile_state/force-full" ]]; then
+  printf 'Previous install succeeded but baseline sync failed; forcing a full APK.\n'
+  requested_mode=full
+elif [[ "$requested_mode" == patch && ! -s "$profile_state/base.apk" ]]; then
+  printf 'No local baseline yet; the first install will send a full APK.\n'
+fi
+
+remote_state=".cache/termux-android-deploy/$PROFILE_NAME"
+remote_run_dir="$remote_state/runs/$run_id"
+remote_cli="$remote_state/archive-patcher-cli.jar"
+
+if [[ "$requested_mode" == patch && -s "$profile_state/base.apk" ]] &&
+  ssh "$remote" test -s "$remote_state/base.apk"; then
+  printf 'Checking the bundled patcher on the workstation...\n'
+  ssh "$remote" mkdir -p "$remote_state"
+  local_cli_hash="$(sha256sum "$PATCHER_JAR" | cut -d ' ' -f 1)"
+  remote_cli_hash="$(
+    ssh "$remote" bash -s -- "$remote_cli" <<'REMOTE'
+if [[ -s "$1" ]]; then
+  sha256sum "$1" | cut -d ' ' -f 1
+fi
+REMOTE
+  )"
+  if [[ "$local_cli_hash" != "$remote_cli_hash" ]]; then
+    scp "$PATCHER_JAR" "$remote:$remote_cli"
+  fi
+fi
+
+printf '\nBuilding %s on %s...\n' "$PROFILE_NAME" "$remote"
+ssh "$remote" bash -s -- \
+  "$workspace" "$gradle_task" "$apk_path" "$PROFILE_NAME" "$run_id" \
+  "$requested_mode" "$java_home" <<'REMOTE'
+set -Eeuo pipefail
+
+workspace=$1
+gradle_task=$2
+apk_path=$3
+profile_name=$4
+run_id=$5
+requested_mode=$6
+java_home=$7
+
+case "$profile_name" in
+  ''|*[!A-Za-z0-9._-]*) echo "Invalid profile name" >&2; exit 2 ;;
+esac
+case "$run_id" in
+  ''|*[!0-9-]*) echo "Invalid run identifier" >&2; exit 2 ;;
+esac
+case "$requested_mode" in
+  patch|full) ;;
+  *) echo "Invalid deployment mode" >&2; exit 2 ;;
+esac
+
+if [[ ! -d "$workspace" || ! -x "$workspace/gradlew" ]]; then
+  echo "Project root or Gradle wrapper not found: $workspace" >&2
+  exit 1
+fi
+if [[ -n "$java_home" ]]; then
+  [[ -x "$java_home/bin/java" ]] || { echo "java not found under JAVA_HOME: $java_home" >&2; exit 1; }
+  export JAVA_HOME="$java_home"
+  export PATH="$JAVA_HOME/bin:$PATH"
+fi
+
+state="$HOME/.cache/termux-android-deploy/$profile_name"
+run_dir="$state/runs/$run_id"
+umask 077
+mkdir -p "$state/runs"
+exec 9>"$state/build.lock"
+flock 9
+mkdir "$run_dir"
+
+cd "$workspace"
+echo "[1/3] Checking for an idle Gradle daemon..."
+daemon_status="$(./gradlew --status 2>&1)" || {
+  printf '%s\n' "$daemon_status" >&2
+  exit 1
+}
+printf '%s\n' "$daemon_status"
+if ! grep -q 'IDLE' <<< "$daemon_status"; then
+  echo "No idle Gradle daemon; start one on the workstation and retry." >&2
+  exit 1
+fi
+
+echo "[2/3] Running $gradle_task..."
+./gradlew --quiet "$gradle_task"
+[[ -s "$apk_path" ]] || { echo "APK not found: $workspace/$apk_path" >&2; exit 1; }
+
+candidate="$run_dir/candidate.apk"
+cp "$apk_path" "$candidate"
+sha256sum "$candidate" | awk '{print $1}' > "$run_dir/sha256"
+
+kind=apk
+if [[ "$requested_mode" == patch && -s "$state/base.apk" ]]; then
+  cli="$state/archive-patcher-cli.jar"
+  [[ -s "$cli" ]] || { echo "Patcher JAR missing on workstation: $cli" >&2; exit 1; }
+  java_bin="$(command -v java)"
+  [[ -z "$java_home" ]] || java_bin="$JAVA_HOME/bin/java"
+
+  echo "[3/3] Generating compressed APK delta..."
+  "$java_bin" -jar "$cli" \
+    --generate --old "$state/base.apk" --new "$candidate" \
+    --patch "$run_dir/update.patch"
+  gzip -9 -c "$run_dir/update.patch" > "$run_dir/update.patch.gz"
+  rm -f -- "$run_dir/update.patch"
+  kind=patch
+else
+  echo "[3/3] Sending full APK (no usable patch baseline)."
+fi
+
+printf '%s\n' "$kind" > "$run_dir/kind"
+REMOTE
+
+printf '\nFetching build result...\n'
+scp "$remote:$remote_run_dir/kind" "$local_tmp/kind"
+scp "$remote:$remote_run_dir/sha256" "$local_tmp/sha256"
+kind="$(cat "$local_tmp/kind")"
+case "$kind" in
+  apk)
+    printf 'Transferring full APK...\n'
+    scp "$remote:$remote_run_dir/candidate.apk" "$local_tmp/candidate.apk"
+    ;;
+  patch)
+    printf 'Transferring compressed patch...\n'
+    scp "$remote:$remote_run_dir/update.patch.gz" "$local_tmp/update.patch.gz"
+    gzip -dc "$local_tmp/update.patch.gz" > "$local_tmp/update.patch"
+    printf 'Applying patch on the phone...\n'
+    java -jar "$PATCHER_JAR" --apply \
+      --old "$profile_state/base.apk" \
+      --patch "$local_tmp/update.patch" \
+      --new "$local_tmp/candidate.apk"
+    ;;
+  *)
+    die "Unexpected artifact type from workstation: $kind"
+    ;;
+esac
+
+expected_hash="$(cat "$local_tmp/sha256")"
+actual_hash="$(sha256sum "$local_tmp/candidate.apk" | cut -d ' ' -f 1)"
+[[ "$actual_hash" == "$expected_hash" ]] || die "APK hash mismatch; refusing to install."
+
+printf '\nInstalling verified APK...\n'
+printf -v quoted_apk '%q' "$local_tmp/candidate.apk"
+rish -c "cp $quoted_apk /data/local/tmp/android-deploy.apk && pm install -r /data/local/tmp/android-deploy.apk"
+
+cp "$local_tmp/candidate.apk" "$profile_state/base.apk.next"
+mv -f "$profile_state/base.apk.next" "$profile_state/base.apk"
+
+if ! ssh "$remote" bash -s -- "$PROFILE_NAME" "$run_id" <<'REMOTE'
+set -Eeuo pipefail
+profile_name=$1
+run_id=$2
+case "$profile_name" in
+  ''|*[!A-Za-z0-9._-]*) echo "Invalid profile name" >&2; exit 2 ;;
+esac
+case "$run_id" in
+  ''|*[!0-9-]*) echo "Invalid run identifier" >&2; exit 2 ;;
+esac
+state="$HOME/.cache/termux-android-deploy/$profile_name"
+run_dir="$state/runs/$run_id"
+test -s "$run_dir/candidate.apk"
+cp "$run_dir/candidate.apk" "$state/base.apk.next"
+mv -f "$state/base.apk.next" "$state/base.apk"
+rm -rf -- "$run_dir"
+REMOTE
+then
+  touch "$profile_state/force-full"
+  die "Installed, but remote baseline sync failed; next run will use a full APK."
+fi
+
+rm -f "$profile_state/force-full"
+printf '\n\033[1;32mUpdate installed; %s baseline synchronized.\033[0m\n' "$PROFILE_NAME"
