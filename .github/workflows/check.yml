@@ -31,7 +31,7 @@ jobs:
           cache: 'gradle'
 
       - name: Run tests.
-        run: ./gradlew :common:jvmTest :common:ui:jvmTest :webDemo:jsBrowserTest
+        run: ./gradlew :common:jvmTest :common:ui:jvmTest :desktop:jvmTest :webDemo:jsBrowserTest
 
       - name: Build Release Bundle
         run: ./gradlew :app:bundleDebug
@@ -43,5 +43,6 @@ jobs:
           files: |
             common/build/test-results/**/*.xml
             common/ui/build/test-results/**/*.xml
+            desktop/build/test-results/**/*.xml
             webDemo/build/test-results/**/*.xml
 

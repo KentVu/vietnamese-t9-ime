@@ -49,7 +49,7 @@ jobs:
           fi
 
       - name: UI Test
-        run: ./gradlew :common:jvmTest :common:ui:jvmTest
+        run: ./gradlew :common:jvmTest :common:ui:jvmTest :desktop:jvmTest
 
       - name: Persist test result
         uses: actions/upload-artifact@v4
@@ -60,6 +60,8 @@ jobs:
             common/build/reports/tests/jvmTest/
             common/ui/build/test-results/
             common/ui/build/reports/tests/jvmTest/
+            desktop/build/test-results/
+            desktop/build/reports/tests/jvmTest/
 
       - name: Build Debug Bundle
         run: ./gradlew :app:bundleDebug
