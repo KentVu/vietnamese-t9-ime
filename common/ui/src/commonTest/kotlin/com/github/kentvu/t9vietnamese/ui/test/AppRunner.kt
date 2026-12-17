@@ -69,8 +69,7 @@ class AppRunner {
   fun ComposeUiTest.candidatesContains(cand: String) {
     //waitForIdle()
     waitUntilAtLeastOneExists(hasTextExactly(cand))
-    onCandidates().onChildren().filterToOne(hasTextExactly(cand))
-    //.assertExists()
+    onCandidates().onChildren().filterToOne(hasTextExactly(cand)).assertExists()
   }
 
   private fun ComposeUiTest.type(c: Char) {
@@ -101,7 +100,7 @@ class AppRunner {
 
   companion object {
     private fun ComposeUiTest.hasKeyEnabled(key: Key) {
-      val matcher= hasText(key.action.displaySymbol) and hasText(key.subChars!!)
+      val matcher= hasText(key.action.displaySymbol) and hasText(key.subChars.orEmpty())
       onNode(matcher).also {
         waitUntil("Init", 30_000) {
           onAllNodes(matcher and isEnabled()).fetchSemanticsNodes().isNotEmpty()
