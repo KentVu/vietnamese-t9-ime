@@ -7,11 +7,6 @@ plugins {
   alias(libs.plugins.compose.compiler)
 }
 
-repositories {
-  mavenCentral()
-  maven("https://maven.pkg.jetbrains.space/public/p/compose/dev")
-}
-
 // https://stackoverflow.com/a/72099910/1562087
 /*val gitHash: String by lazy {
   val stdout = ByteArrayOutputStream()
