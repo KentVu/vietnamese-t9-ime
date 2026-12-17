@@ -18,6 +18,15 @@ pluginManagement {
     google()
     maven("https://maven.pkg.jetbrains.space/public/p/compose/dev")
   }
+  resolutionStrategy {
+    eachPlugin {
+      if (requested.id.id == "com.android.application" ||
+          requested.id.id == "com.android.library"
+      ) {
+        useModule("com.android.tools.build:gradle:${requested.version}")
+      }
+    }
+  }
 }
 plugins {
     id("org.gradle.toolchains.foojay-resolver-convention") version "1.0.0"
